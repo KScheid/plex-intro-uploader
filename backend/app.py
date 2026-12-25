@@ -497,10 +497,18 @@ def _load_rate_state() -> dict:
         pass
     return {}
 
+def _atomic_write_json(path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
 def _save_rate_state() -> None:
     try:
-        RATE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RATE_STATE_FILE.write_text(json.dumps({d: g.to_state() for d, g in rate_gates.items()}, indent=2))
+        _atomic_write_json(RATE_STATE_FILE, {d: g.to_state() for d, g in rate_gates.items()})
     except Exception as e:
         logger.warning(f"Could not save rate-limit state: {e}")
 
@@ -564,8 +572,11 @@ class RateGate:
             )
         hint = _reset_hint_seconds(resp)
         if hint is not None:
-            wait = hint + RESET_BUFFER
-            self.reason = f"Rate limited (HTTP 429); API says the limit resets in {round(hint)}s"
+            wait = min(hint + RESET_BUFFER, GIVE_UP_AFTER)
+            if wait < hint + RESET_BUFFER:
+                self.reason = f"Rate limited (HTTP 429); API reset hint was {round(hint)}s (capped to {round(wait)}s)"
+            else:
+                self.reason = f"Rate limited (HTTP 429); API says the limit resets in {round(hint)}s"
         else:
             wait = min(UNHINTED_PAUSE_START * (2 ** self.strikes), UNHINTED_PAUSE_MAX)
             self.reason = "Rate limited (HTTP 429); no reset time given, backing off"
@@ -579,7 +590,10 @@ class RateGate:
         )
         return wait
 
-    def on_ok(self) -> None:
+    def on_ok(self, request_started_at: Optional[float] = None) -> None:
+        # Don't let an already-in-flight request that returns 200 clear a pause set after it started.
+        if request_started_at is not None and self.paused_until > request_started_at:
+            return
         if self.strikes or self.limited_since is not None or self.paused_until:
             self.strikes = 0
             self.limited_since = None
@@ -603,6 +617,7 @@ async def _gated_request(
             raise JobCancelled()
         if write:
             await gate.pace()
+        started_at = time.time()
         resp = await client.request(method, url, **kwargs)
         if resp.status_code == 429:
             gate.on_rate_limited(resp)
@@ -610,7 +625,7 @@ async def _gated_request(
         if write:
             # Only a successful write proves the write limit has reset (SkipDB reads have a
             # separate, higher limit, so a read getting through says nothing about writes).
-            gate.on_ok()
+            gate.on_ok(started_at)
         return resp
 
 # --- Submit background task ---
@@ -750,9 +765,8 @@ def _load_pending() -> dict:
 
 def _save_pending(data: dict) -> None:
     try:
-        PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
         if data:
-            PENDING_FILE.write_text(json.dumps(data, indent=2))
+            _atomic_write_json(PENDING_FILE, data)
         elif PENDING_FILE.exists():
             PENDING_FILE.unlink()
     except Exception as e:
@@ -835,8 +849,6 @@ async def submit_episodes_task(
     pending[task_id] = {
         "source": source,
         "created_at": task.get("created_at") or datetime.now(timezone.utc).isoformat(),
-        "introdb_api_key": introdb_api_key,
-        "skipdb_api_key": skipdb_api_key,
         "remaining": remaining,
     }
     _save_pending(pending)
@@ -1227,10 +1239,11 @@ async def _resume_pending_jobs() -> None:
     """Pick up submission jobs that were still in flight when the container stopped."""
     from datetime import datetime, timezone
     pending = _load_pending()
+    cfg = _read_config()
+    keys = {"introdb": cfg.get("introbKey"), "skipdb": cfg.get("skipdbKey")}
     for task_id, job in list(pending.items()):
         try:
             episodes = [SubmitEpisode(**row) for row in job.get("remaining", []) if row.get("destinations")]
-            keys = {"introdb": job.get("introdb_api_key"), "skipdb": job.get("skipdb_api_key")}
             # A destination whose key has since been removed can't be resumed — drop it.
             for ep in episodes:
                 ep.destinations = [d for d in (ep.destinations or []) if keys.get(d)]
