@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
   Play, CheckCircle, XCircle, Loader2, Globe, Key, Database, BookOpen,
   AlertCircle, RefreshCw, Upload, Settings2, ChevronDown, ChevronRight,
-  AlertTriangle, RotateCcw, Clock, Zap,
+  AlertTriangle, RotateCcw, Clock, Zap, PauseCircle, Square,
 } from 'lucide-react';
 import InputField from '@/components/InputField';
 
@@ -43,6 +43,27 @@ type SubmitResult = {
   external_id?: string;
 };
 
+// Per-API progress of a submit job. A rate-limited API pauses on its own ("paused") until its
+// limit resets, while the other API keeps going.
+type DestinationProgress = {
+  destination: string;
+  // running | paused | done | gave_up | cancelled
+  state: string;
+  total: number;
+  done: number;
+  paused_until?: string | null;
+  seconds_left: number;
+  reason: string;
+};
+
+type RateLimitStatus = {
+  destination: string;
+  paused: boolean;
+  paused_until: string | null;
+  seconds_left: number;
+  reason: string;
+};
+
 type BackfillResult = {
   title: string;
   season: number;
@@ -75,6 +96,17 @@ type ScheduleStatus = {
   running: boolean;
   next_run: string | null;
   history: ScheduleRunLogEntry[];
+  rate_limits?: Record<string, RateLimitStatus>;
+};
+
+const DEST_LABEL: Record<string, string> = { introdb: 'IntroDB', skipdb: 'SkipDB' };
+
+const fmtWait = (secs: number) => {
+  if (secs < 60) return `${secs}s`;
+  const m = Math.round(secs / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 };
 
 // --- Indeterminate checkbox ---
@@ -107,6 +139,10 @@ const StatusChip = ({ status }: { status: string }) => {
     skipped:       { cls: 'bg-slate-100 text-slate-600',     icon: <AlertCircle className="w-3 h-3" />, label: 'Skipped' },
     failed:        { cls: 'bg-red-100 text-red-700',         icon: <XCircle className="w-3 h-3" />,     label: 'Failed' },
     running:       { cls: 'bg-blue-100 text-blue-700',       icon: <Loader2 className="w-3 h-3 animate-spin" />, label: 'Running' },
+    paused:        { cls: 'bg-amber-100 text-amber-700',     icon: <PauseCircle className="w-3 h-3" />, label: 'Paused' },
+    done:          { cls: 'bg-emerald-100 text-emerald-700', icon: <CheckCircle className="w-3 h-3" />, label: 'Done' },
+    gave_up:       { cls: 'bg-amber-100 text-amber-700',     icon: <AlertTriangle className="w-3 h-3" />, label: 'Gave up' },
+    cancelled:     { cls: 'bg-slate-100 text-slate-600',     icon: <Square className="w-3 h-3" />, label: 'Stopped' },
   };
   const c = cfg[status] ?? cfg.error;
   return (
@@ -174,6 +210,10 @@ const Index = () => {
   const [submitDone, setSubmitDone] = useState(false);
   const [submitProgress, setSubmitProgress] = useState({ current: 0, total: 0, percent: 0 });
   const [submitResults, setSubmitResults] = useState<SubmitResult[]>([]);
+  const [submitDestinations, setSubmitDestinations] = useState<DestinationProgress[]>([]);
+  const [submitTaskId, setSubmitTaskId] = useState<string | null>(null);
+  const [submitSource, setSubmitSource] = useState<string>('manual');
+  const submitPoll = useRef<ReturnType<typeof setInterval> | null>(null);
   // Keep the ordered list of episodes we submitted so we can match back by index for retry
   const [submittedEpisodes, setSubmittedEpisodes] = useState<EpisodeResult[]>([]);
 
@@ -469,6 +509,55 @@ const Index = () => {
 
   // --- Submit ---
 
+  // Poll a submit job until it ends. Used for jobs started here, and to reattach to one already in
+  // flight (a scheduled run, or a job resumed after a container restart) when the page loads.
+  const watchSubmit = useCallback((taskId: string) => {
+    if (submitPoll.current) clearInterval(submitPoll.current);
+    setSubmitTaskId(taskId);
+    const tick = async () => {
+      try {
+        const res = await fetch(`/api/submit/results?task_id=${taskId}`);
+        if (res.status === 404) {
+          if (submitPoll.current) clearInterval(submitPoll.current);
+          setSubmitRunning(false);
+          return;
+        }
+        const d = await res.json();
+        setSubmitProgress({ current: d.current, total: d.total, percent: d.percent });
+        setSubmitResults(d.results);
+        setSubmitDestinations(d.destinations ?? []);
+        setSubmitSource(d.source ?? 'manual');
+        if (d.status === 'completed' || d.status === 'cancelled') {
+          if (submitPoll.current) clearInterval(submitPoll.current);
+          setSubmitRunning(false);
+          setSubmitDone(true);
+        }
+      } catch { /* transient */ }
+    };
+    tick();
+    submitPoll.current = setInterval(tick, 1000);
+  }, []);
+
+  useEffect(() => () => { if (submitPoll.current) clearInterval(submitPoll.current); }, []);
+
+  // On load, reattach to a submit job that's still running (e.g. paused waiting on an API limit)
+  useEffect(() => {
+    fetch('/api/submit/active')
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (!d?.task_id) return;
+        setSubmitRunning(true); setSubmitDone(false);
+        watchSubmit(d.task_id);
+      })
+      .catch(() => { /* backend not up yet */ });
+  }, [watchSubmit]);
+
+  const handleStopSubmit = useCallback(async () => {
+    if (!submitTaskId) return;
+    try { await fetch(`/api/submit/cancel?task_id=${submitTaskId}`, { method: 'POST' }); }
+    catch { /* transient */ }
+  }, [submitTaskId]);
+
   // Shared submit runner. `destinationOverrides` (keyed by resultKey) lets a retry target only
   // the destinations that actually failed for a given episode, instead of every active destination.
   const runSubmit = useCallback(async (
@@ -484,11 +573,10 @@ const Index = () => {
     if (totalCalls === 0) { setErrorMessage('Select at least one destination to submit to.'); return; }
 
     setSubmitRunning(true); setSubmitDone(false);
-    setSubmitResults([]); setSubmittedEpisodes(toSubmit);
+    setSubmitResults([]); setSubmitDestinations([]); setSubmittedEpisodes(toSubmit);
     setSubmitProgress({ current: 0, total: totalCalls, percent: 0 });
     setErrorMessage(null);
 
-    let poll: ReturnType<typeof setInterval> | null = null;
     try {
       const r = await fetch('/api/submit', {
         method: 'POST',
@@ -508,25 +596,12 @@ const Index = () => {
       const data = await r.json();
       if (!r.ok) throw new Error(data.detail || 'Submit failed');
 
-      const taskId = data.task_id;
-      poll = setInterval(async () => {
-        try {
-          const res = await fetch(`/api/submit/results?task_id=${taskId}`);
-          const d = await res.json();
-          setSubmitProgress({ current: d.current, total: d.total, percent: d.percent });
-          setSubmitResults(d.results);
-          if (d.status === 'completed') {
-            if (poll) clearInterval(poll);
-            setSubmitRunning(false);
-            setSubmitDone(true);
-          }
-        } catch { /* transient */ }
-      }, 1000);
+      watchSubmit(data.task_id);
     } catch (e: any) {
       setSubmitRunning(false);
       setErrorMessage(e.message);
     }
-  }, [introbKey, skipdbKey, activeDestinations]);
+  }, [introbKey, skipdbKey, activeDestinations, watchSubmit]);
 
   const handleSubmit = useCallback(() => {
     const toSubmit = matchedResults.filter(r => selectedIds.has(resultKey(r)));
@@ -608,6 +683,7 @@ const Index = () => {
     setScanStatus('idle'); setProgress({ current: 0, total: 0, percent: 0 });
     setLogs([]); setResults([]); setSelectedIds(new Set());
     setSubmitResults([]); setSubmittedEpisodes([]); setSubmitDone(false); setSubmitRunning(false);
+    setSubmitDestinations([]); setSubmitTaskId(null);
     setBackfillResults([]); setBackfillDone(false); setBackfillRunning(false);
     setErrorMessage(null);
   }, []);
@@ -791,6 +867,17 @@ const Index = () => {
               ? <>Next automatic run: <span className="font-medium text-slate-700">{fmtDateTime(scheduleStatus.next_run)}</span></>
               : 'Automatic runs are off.'}
           </p>
+
+          {scheduleStatus?.rate_limits && Object.values(scheduleStatus.rate_limits).some(r => r.paused) && (
+            <div className="mb-4 space-y-1">
+              {Object.values(scheduleStatus.rate_limits).filter(r => r.paused).map(r => (
+                <p key={r.destination} className="text-xs text-amber-700 flex items-center gap-1.5">
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  {DEST_LABEL[r.destination] ?? r.destination} is paused for its rate limit; resumes {fmtDateTime(r.paused_until)}.
+                </p>
+              ))}
+            </div>
+          )}
 
           {scheduleStatus && scheduleStatus.history.length > 0 && (
             <div className="border border-slate-200 rounded-lg overflow-hidden">
@@ -1072,6 +1159,36 @@ const Index = () => {
                 <span>{Math.round(submitProgress.percent)}%</span>
               </div>
             </div>
+
+            {/* Per-API status: a rate-limited API pauses on its own and resumes when its limit resets */}
+            {submitDestinations.length > 0 && (
+              <div className="mb-4 space-y-1.5">
+                {submitSource !== 'manual' && (
+                  <p className="text-xs text-slate-400">Showing the {submitSource === 'scheduled' ? 'scheduled' : submitSource} run in progress.</p>
+                )}
+                {submitDestinations.map(d => (
+                  <div key={d.destination} className="flex items-center gap-2 text-sm flex-wrap">
+                    <span className="w-16 font-medium text-slate-700">{DEST_LABEL[d.destination] ?? d.destination}</span>
+                    <StatusChip status={d.state} />
+                    <span className="text-xs text-slate-500">{d.done} / {d.total}</span>
+                    {d.state === 'paused' && (
+                      <span className="text-xs text-amber-700">
+                        resumes in {fmtWait(d.seconds_left)} ({fmtDateTime(d.paused_until)})
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {submitRunning && submitTaskId && (
+              <div className="mb-4">
+                <button onClick={handleStopSubmit}
+                  className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 text-sm font-medium rounded-lg hover:bg-slate-50 flex items-center gap-2 transition-all">
+                  <Square className="w-3.5 h-3.5" />Stop
+                </button>
+              </div>
+            )}
 
             {/* Summary chips (shown when done) */}
             {submitDone && (
